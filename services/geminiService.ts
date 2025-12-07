@@ -1,103 +1,121 @@
 
 import { GoogleGenAI } from "@google/genai";
 
-// Store the pool of available keys
+// Store keys in memory
 let keyPool: string[] = [];
 
-// Fallback to process.env if no keys provided in config
-const getEnvKey = () => {
-    try {
-        if (typeof process !== 'undefined' && process.env && process.env.API_KEY) {
-            return process.env.API_KEY;
-        }
-        // Fallback for window.process polyfill
-        if ((window as any).process?.env?.API_KEY) {
-            return (window as any).process.env.API_KEY;
-        }
-    } catch (e) {
-        // Ignore
-    }
-    return '';
+/**
+ * Initialize the Gemini service with a list of keys.
+ * It automatically adds the process.env.API_KEY as a backup.
+ */
+export const initializeGemini = (keys: string[]) => {
+  const envKey = process.env.API_KEY;
+  
+  // Create a Set to ensure uniqueness, filter out empty strings
+  const validKeys = new Set(
+    [...keys, envKey].filter(k => k && typeof k === 'string' && k.trim().length > 0)
+  );
+
+  keyPool = Array.from(validKeys);
+  console.log(`[CentralGPT] Neural Link Initialized. Active Keys: ${keyPool.length}`);
 };
 
-// Initialize or update the key pool
-export const initializeGemini = (apiKeys: string[]) => {
-    // Sanitize keys: Trim whitespace, remove empty strings
-    const sanitizedKeys = apiKeys
-        .map(k => k.trim())
-        .filter(k => k.length > 0);
-    
-    keyPool = sanitizedKeys;
-    
-    console.log(`[GeminiService] Initialized with ${keyPool.length} active keys.`);
-};
-
-// Get a client instance using a random key from the pool
-const getAiClient = () => {
-    let selectedKey = '';
-
-    if (keyPool.length > 0) {
-        // Simple rotation: Pick random key to distribute load
-        const randomIndex = Math.floor(Math.random() * keyPool.length);
-        selectedKey = keyPool[randomIndex];
-    } else {
-        // Try fallback
-        selectedKey = getEnvKey();
-    }
-
-    if (!selectedKey) {
-        throw new Error("No Valid API Keys Available. Please configure keys in Admin Panel.");
-    }
-
-    // Return new instance with the selected key
-    return new GoogleGenAI({ apiKey: selectedKey });
-};
-
+/**
+ * Generates content using the Gemini API with automatic key rotation on 429 errors.
+ */
 export const generateResponse = async (
-  prompt: string,
-  systemInstruction: string,
+  prompt: string, 
+  systemInstruction: string, 
   base64Image?: string
 ): Promise<string> => {
-  try {
-    const ai = getAiClient();
-    
-    const parts: any[] = [{ text: prompt }];
+  
+  // Fail-safe: If pool is empty, try to grab env key again
+  if (keyPool.length === 0 && process.env.API_KEY) {
+    keyPool.push(process.env.API_KEY);
+  }
 
-    if (base64Image) {
-      // Remove data URL prefix if present for proper base64 extraction
-      const cleanBase64 = base64Image.split(',')[1];
-      parts.unshift({
-        inlineData: {
-          mimeType: 'image/jpeg', 
-          data: cleanBase64
+  if (keyPool.length === 0) {
+    return "SYSTEM ERROR: No Neural Links (API Keys) detected. Please configure keys in Admin Panel.";
+  }
+
+  // Shuffle keys slightly to distribute load (simple load balancing)
+  const shuffledKeys = [...keyPool].sort(() => Math.random() - 0.5);
+  
+  let lastError: Error | null = null;
+
+  // Attempt generation with each key until one works
+  for (const apiKey of shuffledKeys) {
+    try {
+      const ai = new GoogleGenAI({ apiKey });
+      
+      // Use 'gemini-2.5-flash' for speed and multimodal support
+      const modelId = 'gemini-2.5-flash';
+
+      const parts: any[] = [];
+      
+      // Handle Image Input
+      if (base64Image) {
+        // Data URL format: "data:image/png;base64,....."
+        // We need to extract the mimeType and the base64 data
+        const matches = base64Image.match(/^data:(.+);base64,(.+)$/);
+        
+        if (matches && matches.length === 3) {
+            parts.push({
+                inlineData: {
+                    mimeType: matches[1],
+                    data: matches[2]
+                }
+            });
+        } else {
+            console.warn("[CentralGPT] Invalid image format detected. Skipping image attachment.");
+        }
+      }
+
+      // Add text prompt
+      parts.push({ text: prompt });
+
+      const response = await ai.models.generateContent({
+        model: modelId,
+        contents: {
+           role: 'user',
+           parts: parts
+        },
+        config: {
+          systemInstruction: systemInstruction,
+          temperature: 0.9, // High creativity for the persona
+          topK: 40,
         }
       });
-    }
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
-      contents: {
-        role: 'user',
-        parts: parts
-      },
-      config: {
-        systemInstruction: systemInstruction,
-        temperature: 0.9,
+      // Valid response received
+      if (response.text) {
+        return response.text;
+      } else {
+        throw new Error("Empty response received from node.");
       }
-    });
 
-    return response.text || "No response generated.";
-  } catch (error: any) {
-    console.error("Gemini Error:", error);
-    
-    // enhance error message for UI
-    let msg = error.message || "Unknown error occurred.";
-    if (msg.includes("400") || msg.includes("INVALID_ARGUMENT")) {
-        msg = "API Key Invalid or Expired (400). Check Admin Config.";
-    } else if (msg.includes("429")) {
-        msg = "Rate Limit Exceeded (429). Rotating keys...";
+    } catch (error: any) {
+      console.warn(`[CentralGPT] Key ending in ...${apiKey.slice(-4)} failed.`);
+      lastError = error;
+
+      // Check for specific error codes
+      const isRateLimit = error.message?.includes('429') || error.status === 429;
+      const isQuota = error.message?.includes('quota') || error.message?.includes('exhausted');
+
+      if (isRateLimit || isQuota) {
+        console.log(`[CentralGPT] Rate limit hit. Rerouting neural pathway... (Rotating Key)`);
+        continue; // Try next key in loop
+      }
+
+      // If it's a different error (e.g., 400 Bad Request), it might be the prompt itself, 
+      // but we try one more key just to be safe, unless it's the last one.
+      if (shuffledKeys.indexOf(apiKey) === shuffledKeys.length - 1) {
+          break;
+      }
     }
-    
-    return `System Failure: ${msg}`;
   }
+
+  // If we exit the loop, all keys failed
+  console.error("[CentralGPT] All keys exhausted.", lastError);
+  return `SYSTEM FAILURE: All neural pathways severed. (Rate Limit Exceeded on all ${keyPool.length} keys). Error: ${lastError?.message || 'Unknown'}`;
 };
